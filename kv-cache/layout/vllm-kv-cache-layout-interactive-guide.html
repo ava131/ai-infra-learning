@@ -1,0 +1,84 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>vLLM v0.30.0 KV Cache Layout 分章交互指南 · 总览</title>
+<link rel="stylesheet" href="guide/assets/style.css" />
+</head>
+<body data-page="hub">
+<div class="app-shell">
+  <aside class="sidebar" id="sidebar"></aside>
+  <main class="main">
+    <header class="hero">
+      <div class="hero-badges">
+        <span class="badge">📘 RFC #42082 统一 5D KV 布局</span>
+        <span class="badge">📚 7 个独立分章页 · 每页只讲透一件事</span>
+        <span class="badge">🧠 Qwen3.8-27B 混合架构实战</span>
+        <span class="badge">🔥 Native CUDA vs Ascend NPU</span>
+      </div>
+      <h1>vLLM KV Cache Layout 深度交互学习指南</h1>
+      <p>
+        全部内容严格核验自 <code>vllm v0.30.0</code>（<code>ced6857</code>）与 <code>vllm-ascend v0.30.0</code>（<code>c09d3e2</code>）源码。已按主题拆分为 <strong>7 个独立轻量页面</strong>，每页聚焦一个核心模块并配专属交互实验台，按顺序刷完约 25–30 分钟即可彻底吃透。
+      </p>
+      <div style="margin-top:20px;display:flex;gap:10px;flex-wrap:wrap;">
+        <a class="btn primary" style="text-decoration:none;padding:10px 18px;" href="guide/01-concepts.html">🚀 从第 1 页开始学习 →</a>
+        <a class="btn cyan active" style="text-decoration:none;padding:10px 18px;" href="guide/02-layouts.html">直达第 2 页：6 大布局与全局视图</a>
+      </div>
+    </header>
+
+    <div class="hub-grid">
+      <a class="hub-card" href="guide/01-concepts.html">
+        <div class="step">Page 01 · First Principles</div>
+        <div class="title">核心概念：Buffer / Group / Block / Page / Slot</div>
+        <div class="desc">先把 5 个容易混淆的术语彻底分清，并打破“为什么 RFC #42082 没有单独的 K/V 维 2”的旧观念。</div>
+        <div class="meta"><span>🔍 Lab 1：5 级概念放大镜</span><span>约 3 min →</span></div>
+      </a>
+
+      <a class="hub-card" href="guide/02-layouts.html" style="border-color:color-mix(in srgb,var(--c-B) 40%,var(--border));">
+        <div class="step">Page 02 · Core · 逻辑 vs 物理 + 权衡</div>
+        <div class="title">6 大物理布局、全局显存切片与设计权衡</div>
+        <div class="desc">按 4×4×4×4 示例直观呈现 6 种布局的行/列聚焦、Page 内部 H×N 展开、L/B/H/N/C 全局物理切片视图与异构 TP 切分。</div>
+        <div class="meta"><span>交互：行列聚焦 + 全局 5 维切片</span><span>约 6 min →</span></div>
+      </a>
+
+      <a class="hub-card" href="guide/03-resolver.html">
+        <div class="step">Page 03 · Auto Selection</div>
+        <div class="title">vLLM 如何自动选布局？决策引擎与 Backend 全景</div>
+        <div class="desc">复现 <code>resolve_kv_cache_layout()</code> 的 4 步裁决逻辑，附可搜索的 v0.30.0 全量 Backend 支持矩阵。</div>
+        <div class="meta"><span>🎛️ Lab 3：布局决策模拟器</span><span>约 4 min →</span></div>
+      </a>
+
+      <a class="hub-card" href="guide/04-startup.html">
+        <div class="step">Page 04 · Startup Allocation</div>
+        <div class="title">启动时如何分配 Block？8 步链路与 Aliasing 魔法</div>
+        <div class="desc">追踪从预对齐、Profiling 到单块 flat <code>int8</code> 显存池重叠映射与虚拟 Kernel Block 切分的源码全过程。</div>
+        <div class="meta"><span>⚙️ 8 步源码步进器</span><span>约 4 min →</span></div>
+      </a>
+
+      <a class="hub-card" href="guide/05-qwen38.html">
+        <div class="step">Page 05 · Worked Example</div>
+        <div class="title">实战精算：Qwen3.8-27B 3:1 混合架构逐字节拆解</div>
+        <div class="desc">为什么 48 层 Gated DeltaNet + 16 层 FullAttn 会拆成 4 个等宽 Group？动态调参算清每一个字节。</div>
+        <div class="meta"><span>🧮 Lab 4：Qwen3.8 实时精算器</span><span>约 5 min →</span></div>
+      </a>
+
+      <a class="hub-card" href="guide/06-runtime.html">
+        <div class="step">Page 06 · Runtime Scheduling</div>
+        <div class="title">运行时沙盘：BlockPool、block_id 与前缀缓存</div>
+        <div class="desc">看懂 <code>null_block (0)</code>、<code>MultiGroupBlockTable</code>、左右双向前缀缓存扫描与跨组复用 <code>KVBlockZeroer</code>。</div>
+        <div class="meta"><span>▶️ Lab 5：5 步动态调度沙盘</span><span>约 4 min →</span></div>
+      </a>
+
+      <a class="hub-card" href="guide/07-ascend.html">
+        <div class="step">Page 07 · Ascend NPU &amp; Quiz</div>
+        <div class="title">昇腾 vllm-ascend 差异、ND/NZ 揭秘与 5 题自测</div>
+        <div class="desc">拆解 2 MiB 对齐、3 种 NZ 形态、GDN <code>AutoContiguous</code> 避坑与 Mooncake 零步长复用，最后 5 题检验。</div>
+        <div class="meta"><span>🟠 Lab 6：CUDA vs NPU + Quiz</span><span>约 5 min →</span></div>
+      </a>
+    </div>
+  </main>
+</div>
+<script src="guide/assets/common.js"></script>
+</body>
+</html>

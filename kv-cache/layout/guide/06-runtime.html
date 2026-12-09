@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>第 6 页 · 运行时 BlockPool 与前缀缓存 — vLLM KV Cache Layout 指南</title>
+<link rel="stylesheet" href="assets/style.css" />
+</head>
+<body data-page="06">
+<div class="app-shell">
+  <aside class="sidebar" id="sidebar"></aside>
+  <main class="main">
+    <div class="page-header">
+      <div>
+        <span class="page-kicker">Page 06 / 07 · Runtime BlockPool &amp; Slot Mapping</span>
+        <h1>运行时动态视角：全局 <code>block_id</code>、<code>MultiGroupBlockTable</code> 与前缀缓存</h1>
+      </div>
+      <span class="src-tag">block_pool.py · single_type_kv_cache_manager.py · block_table.py</span>
+    </div>
+
+    <p>
+      启动完成后，调度器拿着 <strong>1 个全局 <code>BlockPool</code></strong> 和 <strong>4 个 Group 管理器</strong>（Group 0 用 <code>FullAttentionManager</code>，Group 1/2/3 用 <code>MambaManager</code>）进入在线推理。下面用 5 个连续场景一步步看透：<code>null_block (0)</code>、全局 <code>block_id</code> 跨组混用、<code>slot_mapping</code>、左右双向前缀缓存扫描，以及跨组复用清零 <code>KVBlockZeroer</code>！
+    </p>
+
+    <!-- Lab 5 -->
+    <div class="lab-card">
+      <div class="lab-header">
+        <div class="lab-title"><span class="lab-pill">Lab 5</span> 运行时 BlockPool &amp; MultiGroupBlockTable 演练场</div>
+        <div class="btn-group" id="rtStepBtns">
+          <button class="btn active" data-step="0">① 初始态</button>
+          <button class="btn" data-step="1">② Req A Prefill</button>
+          <button class="btn" data-step="2">③ Req A 跨块 Decode</button>
+          <button class="btn" data-step="3">④ Req B 前缀命中</button>
+          <button class="btn" data-step="4">⑤ 释放 A &amp; 跨组清零</button>
+        </div>
+      </div>
+
+      <div id="rtNarr" class="callout" style="margin-top:0;"></div>
+
+      <div class="grid-2">
+        <div>
+          <div style="font-size:0.82rem;font-weight:750;margin-bottom:6px;">全局物理 BlockPool（16 块：<code>block_id = 0</code> 永久为 NULL）</div>
+          <div class="pool-grid" id="rtPool"></div>
+        </div>
+        <div>
+          <div style="font-size:0.82rem;font-weight:750;margin-bottom:6px;">MultiGroupBlockTable（每个 <code>group_id</code> 一张逻辑表）</div>
+          <div class="table-wrap" style="margin:0;">
+            <table>
+              <thead>
+                <tr><th>请求 / Group</th><th>Logical Block Table</th><th><code>slot_mapping</code> 机制</th></tr>
+              </thead>
+              <tbody id="rtTables"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="formula-bar" id="rtFormula" style="margin-top:12px;"></div>
+    </div>
+
+    <h2><code>FullAttentionManager</code> vs <code>MambaManager</code> 核心行为对比</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>维度</th>
+            <th><code>FullAttentionManager</code> (Group 0)</th>
+            <th><code>MambaManager</code> (Group 1 / 2 / 3)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>序列生命周期保块策略</strong></td>
+            <td>保留从位置 <code>0</code> 到 <code>num_tokens</code> 的<strong>全部</strong>历史块，直到请求结束</td>
+            <td><code>get_num_skipped_tokens(n) = n - 1</code>：循环状态只需最新状态！<code>none</code> 模式恒占 1 块，<code>align</code> 模式常驻 1~2 块，过期块释放回 Pool 并用 <code>block_id=0 (NULL)</code> 占位</td>
+          </tr>
+          <tr>
+            <td><strong>前缀缓存匹配方向</strong></td>
+            <td><strong>从左往右</strong>（<code>0 → k</code>）扫描，遇第一个 Miss 立即停止</td>
+            <td><strong>从右往左</strong>（<code>max_len → 0</code>）扫描，命中<strong>最右侧</strong>快照即停，左侧 <code>[0..i-1]</code> 全填 <code>NULL (0)</code></td>
+          </tr>
+          <tr>
+            <td><strong>多组协同裁决</strong><br/>(<code>HybridKVCacheCoordinator</code>)</td>
+            <td>排在最前面扫描，先给出最大公共前缀上界 <code>curr_hit_length</code></td>
+            <td>在 <code>curr_hit_length</code> 内反向找快照；若命中更短，会反向截断 FullAttn 的命中块列表</td>
+          </tr>
+          <tr>
+            <td><strong>Hash 防碰撞</strong></td>
+            <td colspan="2">统一使用 <code>BlockHashWithGroupId = block_hash + group_id.to_bytes(4, "big")</code>，彻底隔离不同 Group 的前缀缓存键</td>
+          </tr>
+          <tr>
+            <td><strong>Kernel 寻址方式</strong></td>
+            <td><code>slot_id = kernel_block_id * kernel_bs + offset</code>（支持虚拟块展开）</td>
+            <td><code>SlotMappingMode.NONE</code>；GDN 直接读 <code>block_table[:, active_col]</code> 拿 <code>state_indices</code></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <nav class="pager" id="pager"></nav>
+  </main>
+</div>
+
+<script src="assets/common.js"></script>
+<script>
+(function () {
+  const states = [
+    {
+      narr: "<strong>① 初始态（引擎刚启动）：</strong>全局 <code>BlockPool</code> 有 16 个物理块。<code>block_id = 0</code> 永久弹出作为 <code>null_block</code>（虚线灰块）；<code>block_id = 1..15</code> 全在 <code>FreeKVCacheBlockQueue</code> 里，尚未归属任何 Group。",
+      pool: Array.from({ length: 16 }, (_, i) => i === 0 ? { id: 0, cls: "blk-null", own: "NULL", ref: "永久保留" } : { id: i, cls: "", own: "Free", ref: "ref=0" }),
+      tables: [["(尚无活跃请求)", "—", "等待调度器分配..."]],
+      formula: "usable_blocks = num_gpu_blocks - 1 = 15  |  BlockHashWithGroupId = sha256(tokens) + group_id.to_bytes(4, 'big')"
+    },
+    {
+      narr: "<strong>② Req A 进入 Prefill（长度 = 3 个 Block）：</strong>Group 0（FullAttn）从 Pool 队头拿走 <code>#1, #2, #3</code>；Group 1/2/3（GDN，align 模式）各只需 1 块存末尾状态，分别拿走 <code>#4, #5, #6</code>，历史位置 0、1 全部填 <code>0 (NULL)</code>！",
+      pool: Array.from({ length: 16 }, (_, i) => {
+        if (i === 0) return { id: 0, cls: "blk-null", own: "NULL", ref: "占位" };
+        if (i <= 3) return { id: i, cls: "blk-g0", own: "G0·Full", ref: "ref=1" };
+        if (i === 4) return { id: i, cls: "blk-g1", own: "G1·GDN", ref: "ref=1" };
+        if (i === 5) return { id: i, cls: "blk-g2", own: "G2·GDN", ref: "ref=1" };
+        if (i === 6) return { id: i, cls: "blk-g3", own: "G3·GDN", ref: "ref=1" };
+        return { id: i, cls: "", own: "Free", ref: "ref=0" };
+      }),
+      tables: [
+        ["Req A · Group 0 (FullAttn)", "[1, 2, 3]", "slot_id = kernel_blk * kernel_bs + offset"],
+        ["Req A · Group 1 (GDN)", "[0, 0, 4]", "SlotMappingMode.NONE → state_idx = 4"],
+        ["Req A · Group 2 (GDN)", "[0, 0, 5]", "SlotMappingMode.NONE → state_idx = 5"],
+        ["Req A · Group 3 (GDN)", "[0, 0, 6]", "SlotMappingMode.NONE → state_idx = 6"]
+      ],
+      formula: "注意物理地址复用：#1..#3 与 #4..#6 来自同一块 flat int8 显存，只是 #1..#3 用 FullAttn 视角访问，#4..#6 用 GDN (conv+ssm) 视角访问！"
+    },
+    {
+      narr: "<strong>③ Req A Decode 跨过第 4 个 Block 边界：</strong>Group 0 追加 <code>#7</code>（保留全部 4 块）；Group 1/2/3 各新分配 <code>#8, #9, #10</code> 写新状态，同时上一边界的快照 <code>#4, #5, #6</code> 记入前缀缓存并退休（表里旧槽位逐步被 <code>remove_skipped_blocks</code> 置为 <code>0</code>）！",
+      pool: Array.from({ length: 16 }, (_, i) => {
+        if (i === 0) return { id: 0, cls: "blk-null", own: "NULL", ref: "占位" };
+        if (i <= 3 || i === 7) return { id: i, cls: "blk-g0", own: "G0·Full", ref: "ref=1" };
+        if (i === 4) return { id: i, cls: "blk-g1 blk-cached", own: "G1·Cache", ref: "ref=0(LRU)" };
+        if (i === 5) return { id: i, cls: "blk-g2 blk-cached", own: "G2·Cache", ref: "ref=0(LRU)" };
+        if (i === 6) return { id: i, cls: "blk-g3 blk-cached", own: "G3·Cache", ref: "ref=0(LRU)" };
+        if (i === 8) return { id: i, cls: "blk-g1", own: "G1·GDN", ref: "ref=1" };
+        if (i === 9) return { id: i, cls: "blk-g2", own: "G2·GDN", ref: "ref=1" };
+        if (i === 10) return { id: i, cls: "blk-g3", own: "G3·GDN", ref: "ref=1" };
+        return { id: i, cls: "", own: "Free", ref: "ref=0" };
+      }),
+      tables: [
+        ["Req A · Group 0 (FullAttn)", "[1, 2, 3, 7]", "保留全部历史 4 块"],
+        ["Req A · Group 1 (GDN)", "[0, 0, 0, 8]", "旧块 #4 进前缀缓存 (ref=0, LRU 队尾)"],
+        ["Req A · Group 2 (GDN)", "[0, 0, 0, 9]", "旧块 #5 进前缀缓存 (ref=0, LRU 队尾)"],
+        ["Req A · Group 3 (GDN)", "[0, 0, 0, 10]", "旧块 #6 进前缀缓存 (ref=0, LRU 队尾)"]
+      ],
+      formula: "FullAttn 显存 O(L) 增长，但 GDN 始终只常驻 1~2 块活跃状态！retired 块挂回 free_block_queue 尾部保留前缀缓存哈希。"
+    },
+    {
+      narr: "<strong>④ Req B 到达（与 Req A 共享前 3 个 Block 的 System Prompt！）：</strong><code>HybridKVCacheCoordinator</code> 启动协同匹配：① <code>FullAttentionManager</code> <strong>从左往右</strong>命中 <code>#1, #2, #3</code>（<code>ref_cnt: 1→2</code>）；② <code>MambaManager</code> <strong>从右往左</strong>立刻在位置 2 命中缓存块 <code>#4, #5, #6</code>（<code>ref_cnt: 0→1</code>，直接复活！），位置 0、1 填 <code>0</code>！",
+      pool: Array.from({ length: 16 }, (_, i) => {
+        if (i === 0) return { id: 0, cls: "blk-null", own: "NULL", ref: "占位" };
+        if (i <= 3) return { id: i, cls: "blk-g0", own: "G0·共享", ref: "ref=2 ★" };
+        if (i === 7) return { id: i, cls: "blk-g0", own: "G0·A", ref: "ref=1" };
+        if (i === 4) return { id: i, cls: "blk-g1", own: "G1·命中", ref: "ref=1 ★" };
+        if (i === 5) return { id: i, cls: "blk-g2", own: "G2·命中", ref: "ref=1 ★" };
+        if (i === 6) return { id: i, cls: "blk-g3", own: "G3·命中", ref: "ref=1 ★" };
+        if (i === 8) return { id: i, cls: "blk-g1", own: "G1·A", ref: "ref=1" };
+        if (i === 9) return { id: i, cls: "blk-g2", own: "G2·A", ref: "ref=1" };
+        if (i === 10) return { id: i, cls: "blk-g3", own: "G3·A", ref: "ref=1" };
+        if (i === 11) return { id: i, cls: "blk-g0", own: "G0·B新", ref: "ref=1" };
+        if (i === 12) return { id: i, cls: "blk-g1", own: "G1·B新", ref: "ref=1" };
+        return { id: i, cls: "", own: "Free", ref: "ref=0" };
+      }),
+      tables: [
+        ["Req B · Group 0 (FullAttn)", "[1, 2, 3, 11]", "左→右命中 #1,#2,#3，仅新配 #11"],
+        ["Req B · Group 1 (GDN)", "[0, 0, 4, 12]", "右→左命中 #4 (跳过前2块填0)，新配 #12"],
+        ["Req B · Group 2/3 (GDN)", "[0, 0, 5/6, ...]", "右→左直接复活 #5 / #6 作为初始状态"]
+      ],
+      formula: "FullAttn 左→右扫描 (需要完整连续历史)  vs  Mamba/GDN 右→左扫描 (只需最右端单份循环状态快照)！"
+    },
+    {
+      narr: "<strong>⑤ Req A 完成释放，且新请求 C 跨组复用旧 GDN 块 <code>#8</code>：</strong>Req A 释放未缓存的 <code>#8</code>（<code>prepend</code> 到空闲队头，优先复用），紧接着 Group 0（FullAttn）申请新块拿到了曾经存过 GDN 浮点状态的 <code>#8</code>！此时 <strong><code>KVBlockZeroer</code></strong>（金框高亮）在 forward 前发射 GPU 核把 <code>#8</code> 清零，彻底杜绝脏数据污染！",
+      pool: Array.from({ length: 16 }, (_, i) => {
+        if (i === 0) return { id: 0, cls: "blk-null", own: "NULL", ref: "占位" };
+        if (i <= 3) return { id: i, cls: "blk-g0", own: "G0·B", ref: "ref=1" };
+        if (i === 7) return { id: i, cls: "blk-g0 blk-cached", own: "G0·Cache", ref: "ref=0" };
+        if (i === 8) return { id: i, cls: "blk-g0 blk-zeroed", own: "G0·清零!", ref: "原G1→G0" };
+        if (i === 4) return { id: i, cls: "blk-g1", own: "G1·B", ref: "ref=1" };
+        if (i === 5) return { id: i, cls: "blk-g2", own: "G2·B", ref: "ref=1" };
+        if (i === 6) return { id: i, cls: "blk-g3", own: "G3·B", ref: "ref=1" };
+        if (i === 11) return { id: i, cls: "blk-g0", own: "G0·B", ref: "ref=1" };
+        if (i === 12) return { id: i, cls: "blk-g1", own: "G1·B", ref: "ref=1" };
+        return { id: i, cls: "", own: "Free", ref: "ref=0" };
+      }),
+      tables: [
+        ["Req C · Group 0 (FullAttn)", "[8, ...]", "⚡ 复用原 GDN 块 #8 → KVBlockZeroer 先清零"],
+        ["Free Queue 策略", "未哈希→队头(LIFO)", "已哈希缓存→队尾(LRU)，尾块先淘汰、前缀最后淘汰"]
+      ],
+      formula: "kv_cache_config.needs_kv_cache_zeroing = has_mamba_layers or has_mixed_precision_kv_cache  →  _zero_kv_blocks_kernel(#8)"
+    }
+  ];
+
+  function render(step) {
+    const s = states[step];
+    document.querySelectorAll("#rtStepBtns .btn").forEach((b, i) => b.classList.toggle("active", i === step));
+    document.getElementById("rtNarr").innerHTML = s.narr;
+    document.getElementById("rtPool").innerHTML = s.pool.map(p => `
+      <div class="blk-slot ${p.cls}">
+        <div class="id">#${p.id}</div>
+        <div class="own">${p.own}</div>
+        <div class="ref">${p.ref}</div>
+      </div>
+    `).join("");
+    document.getElementById("rtTables").innerHTML = s.tables.map(t => `
+      <tr>
+        <td><strong>${t[0]}</strong></td>
+        <td class="mono" style="color:var(--c-B);font-weight:700;">${t[1]}</td>
+        <td style="font-size:0.8rem;color:var(--text-muted);">${t[2]}</td>
+      </tr>
+    `).join("");
+    document.getElementById("rtFormula").textContent = s.formula;
+  }
+  document.querySelectorAll("#rtStepBtns .btn").forEach(b => b.addEventListener("click", () => render(+b.dataset.step)));
+  render(0);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,264 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>第 3 页 · 布局自动决策引擎与 Backend 全景 — vLLM KV Cache Layout 指南</title>
+<link rel="stylesheet" href="assets/style.css" />
+</head>
+<body data-page="03">
+<div class="app-shell">
+  <aside class="sidebar" id="sidebar"></aside>
+  <main class="main">
+    <div class="page-header">
+      <div>
+        <span class="page-kicker">Page 03 / 07 · Automatic Layout Resolution</span>
+        <h1>vLLM 如何自动选择布局？全局决策引擎与 Backend 全景</h1>
+      </div>
+      <span class="src-tag">vllm/v1/attention/backends/utils.py:190-322</span>
+    </div>
+
+    <p>
+      在 vLLM v0.30.0 中，布局是<strong>全模型全局唯一</strong>的（在 <code>EngineCore._initialize_kv_caches</code> 中、显存 profiling 之前一次性敲定并广播给全部 Worker）。普通场景下用户无需手动指定（仅支持通过环境变量 <code>VLLM_KV_CACHE_LAYOUT</code> 覆盖，没有 CLI 参数）。
+    </p>
+
+    <div class="card">
+      <strong style="font-size:0.98rem;">完整 4 步裁决规则（源码级还原）</strong>
+      <ol style="font-size:0.9rem;margin-top:8px;margin-bottom:0;">
+        <li><strong>Backend 支持集求交</strong>：询问每个 <code>AttentionBackend.supported_kv_cache_layouts()</code>。返回 <code>None</code> 表示“全支持、无偏好”（默认顺位 <code>LBNHC → LBHNC → BLNHC → BLHNC → BHLNC → LHBNC</code>）。多后端声明不同列表时取交集并按第一顺位票数排序；空交集直接抛 <code>ValueError</code>。</li>
+        <li><strong>HMA 混合规格过滤</strong>（<code>utils.py:289-299</code>）：只要各层 <code>(num_heads, num_states, page_size_bytes)</code> 不止一种（如 Qwen3.8-27B 混合 FullAttn + GDN），立刻剔除非 <code>is_block_compact</code> 布局（<code>LHBNC</code>、<code>BHLNC</code>）。</li>
+        <li><strong>异构 Page Size 多组校验</strong>（<code>kv_cache_utils.py:1614-1645</code>）：若未对齐导致 <code>len(page_sizes) &gt; 1</code> 且有多个 Group，则强制要求 <code>is_block_outermost</code>（<code>BLHNC / BLNHC</code>）。</li>
+        <li><strong>三级优先级拍板</strong>：<code>VLLM_KV_CACHE_LAYOUT</code> 环境变量（不兼容直接 <code>ValueError</code>） &gt; <code>KVConnector.get_required_kvcache_layout()</code>（不兼容则 warn 并回退） &gt; 候选首位 <code>candidates[0]</code>。</li>
+      </ol>
+    </div>
+
+    <!-- Lab 3 -->
+    <div class="lab-card">
+      <div class="lab-header">
+        <div class="lab-title"><span class="lab-pill">Lab 3</span> vLLM v0.30.0 布局决策模拟器</div>
+        <span class="src-tag">自由组合 4 个维度，实时观察每一步如何筛选淘汰</span>
+      </div>
+
+      <div class="ctrl-row">
+        <div class="ctrl-item">
+          <label>Attention Backend</label>
+          <select id="simBackend">
+            <option value="FLASH_ATTN">FLASH_ATTN (CUDA 通用)</option>
+            <option value="FLASHINFER_SM90">FLASHINFER (Hopper SM90)</option>
+            <option value="FLASHINFER_SM100">FLASHINFER (Blackwell SM100)</option>
+            <option value="TRITON_ATTN">TRITON_ATTN</option>
+            <option value="FLEX_ATTENTION">FLEX_ATTENTION</option>
+            <option value="B12X">B12X (SM120/121)</option>
+            <option value="CPU_ATTN">CPU_ATTN</option>
+            <option value="ROCM_ATTN">ROCM_ATTN (HIP)</option>
+            <option value="DSV4_INDEXER">MLA + DEEPSEEK_V4_INDEXER</option>
+            <option value="QWEN_QSA">FLASH_ATTN + QWEN4_QSA</option>
+          </select>
+        </div>
+        <div class="ctrl-item">
+          <label>模型架构类型</label>
+          <select id="simModel">
+            <option value="uniform">纯 FullAttention (如 Llama / Qwen3)</option>
+            <option value="hybrid_qwen">混合 FullAttn + GDN (Qwen3.8-27B)</option>
+            <option value="mla">DeepSeek MLA (H=1)</option>
+            <option value="mixed_page">多组不等长 Page Size (未 padding)</option>
+          </select>
+        </div>
+        <div class="ctrl-item">
+          <label>KV Connector / Offload</label>
+          <select id="simConn">
+            <option value="none">无 Connector</option>
+            <option value="nixl">NixlConnector (PD 异构 TP)</option>
+            <option value="mooncake">MooncakeConnector (PD)</option>
+            <option value="offload">OffloadingConnector (普通)</option>
+            <option value="hisparse">Offloading + HiSparseConnector</option>
+            <option value="lmcache">LMCacheMPConnector</option>
+          </select>
+        </div>
+        <div class="ctrl-item">
+          <label>VLLM_KV_CACHE_LAYOUT 覆盖</label>
+          <select id="simEnv">
+            <option value="">(未设置 · 自动决策)</option>
+            <option value="LBNHC">LBNHC (或 NHD)</option>
+            <option value="LBHNC">LBHNC (或 HND)</option>
+            <option value="BLHNC">BLHNC</option>
+            <option value="BLNHC">BLNHC</option>
+            <option value="LHBNC">LHBNC</option>
+            <option value="BHLNC">BHLNC</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="simOutput"></div>
+    </div>
+
+    <h2>vLLM v0.30.0 全量 Attention Backend 布局支持审计表</h2>
+    <div style="margin-bottom:10px;">
+      <input type="text" class="search-input" id="backendSearch" placeholder="🔍 过滤 Backend、布局名或关键词（如 SM100、MLA、ROCm、QSA）..." />
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Backend</th>
+            <th><code>supported_kv_cache_layouts()</code></th>
+            <th>默认结果</th>
+            <th>背后原因与源码位置</th>
+          </tr>
+        </thead>
+        <tbody id="backendTbody"></tbody>
+      </table>
+    </div>
+
+    <nav class="pager" id="pager"></nav>
+  </main>
+</div>
+
+<script src="assets/common.js"></script>
+<script>
+(function () {
+  const ALL = ["LBNHC", "LBHNC", "BLNHC", "BLHNC", "BHLNC", "LHBNC"];
+  const COMPACT = new Set(["LBNHC", "LBHNC", "BLNHC", "BLHNC"]);
+  const B_OUTER = new Set(["BLNHC", "BLHNC", "BHLNC"]);
+
+  const BACKENDS = {
+    FLASH_ATTN: { list: null, desc: "FlashAttentionBackend 返回 None（全布局步长感知）" },
+    FLASHINFER_SM90: { list: null, desc: "FlashInfer (SM90) 返回 None（NHD/HND 均支持）" },
+    FLASHINFER_SM100: { list: ["LBHNC", "BLHNC"], desc: "FlashInfer (Blackwell SM100) trtllm-gen 核强制要求 HND 块内序 → (LBHNC, BLHNC)" },
+    TRITON_ATTN: { list: null, desc: "TritonAttentionBackend 返回 None（显式传入 3 个 stride）" },
+    FLEX_ATTENTION: { list: ["LBNHC"], desc: "FlexAttention 需要零拷贝 flatten (B, N) → 仅支持 (LBNHC,)" },
+    B12X: { list: ["LBHNC", "BLHNC"], desc: "B12X (SM120/121) 分离 K/V 槽位且要求 H-before-N → (LBHNC, BLHNC)" },
+    CPU_ATTN: { list: ["LBHNC"], desc: "CPUAttentionBackend 要求连续 Head-major 块内序 → (LBHNC,)" },
+    ROCM_ATTN: { list: ["LHBNC", "LBHNC"], desc: "ROCm HIP PagedAttention 偏好连续 K/V Slab → (LHBNC, LBHNC)" },
+    DSV4_INDEXER: { list: ["BLHNC", "BLNHC"], desc: "DeepSeek V4 Indexer 将索引页与 MLA 页同块紧打包 → (BLHNC, BLNHC)" },
+    QWEN_QSA: { list: ["BLNHC", "BLHNC"], desc: "Qwen4Exp QSAStateBackend 混合不等长辅助页 → (BLNHC, BLHNC)" }
+  };
+
+  const CONNECTORS = {
+    none: { req: () => null, desc: "未配置 KV Connector" },
+    nixl: { req: (m) => m === "mla" ? null : "LBHNC", desc: "NixlConnector：MLA 返回 None；非 MLA 要求 LBHNC（异构 TP RDMA 零重排）" },
+    mooncake: { req: (m) => m === "mla" ? null : "LBHNC", desc: "MooncakeConnector：MLA 返回 None；非 MLA 要求 LBHNC" },
+    offload: { req: () => "LBHNC", desc: "OffloadingConnector（无 HiSparse）：默认偏好 LBHNC" },
+    hisparse: { req: () => "BLHNC", desc: "Offloading + HiSparseConnector：要求整块卸载布局 BLHNC" },
+    lmcache: { req: () => null, desc: "LMCacheMPConnector：返回 None（无强制布局）" }
+  };
+
+  function chipsHtml(allowed, winner = null, errItem = null) {
+    return ALL.map(l => {
+      if (errItem === l) return `<span class="l-chip err">${l} ✗ 冲突报错</span>`;
+      if (winner === l) return `<span class="l-chip win">${l} ★ 最终选中</span>`;
+      return `<span class="l-chip ${allowed.includes(l) ? 'keep' : 'drop'}">${l}</span>`;
+    }).join("");
+  }
+
+  function runSim() {
+    const bkKey = document.getElementById("simBackend").value;
+    const modKey = document.getElementById("simModel").value;
+    const connKey = document.getElementById("simConn").value;
+    const envVal = document.getElementById("simEnv").value;
+
+    const bk = BACKENDS[bkKey];
+    const conn = CONNECTORS[connKey];
+    let cand = bk.list ? [...bk.list] : [...ALL];
+
+    let html = `
+      <div class="sim-stage">
+        <div class="sim-stage-head"><span>Step 1 · Backend 支持集求交 (<code>get_supported_kv_cache_layouts</code>)</span><span class="src-tag">${bkKey}</span></div>
+        <div style="font-size:0.83rem;color:var(--text-muted);margin-bottom:8px;">${bk.desc}</div>
+        <div class="layout-chips">${chipsHtml(cand)}</div>
+      </div>
+    `;
+
+    let stage2Note = "所有层具有相同 (num_heads, num_states, page_size_bytes)，无需额外过滤。";
+    if (modKey === "hybrid_qwen") {
+      cand = cand.filter(l => COMPACT.has(l));
+      stage2Note = "混合模型存在 FullAttn 与 GDN 多种 HNC 规格 → 触发 HMA 过滤：仅保留 <code>is_block_compact</code> 布局（剔除 LHBNC、BHLNC）！";
+    } else if (modKey === "mixed_page") {
+      cand = cand.filter(l => COMPACT.has(l) && B_OUTER.has(l));
+      stage2Note = "多组存在未对齐的异构 <code>page_size_bytes</code> → <code>validate_kv_cache_layout</code> 强制要求 <code>is_block_compact &amp;&amp; is_block_outermost</code>（仅剩 BLHNC / BLNHC）！";
+    } else if (modKey === "mla") {
+      stage2Note = "MLA 单头（<code>H=1</code>），物理上 <code>LBNHC ≡ LBHNC</code>、<code>BLNHC ≡ BLHNC</code>，不触发 HMA 过滤。";
+    }
+
+    html += `
+      <div class="sim-stage">
+        <div class="sim-stage-head"><span>Step 2 · HMA 混合规格 &amp; 异构 Page Size 约束</span><span class="src-tag">utils.py:289 · kv_cache_utils.py:1614</span></div>
+        <div style="font-size:0.83rem;color:var(--text-muted);margin-bottom:8px;">${stage2Note}</div>
+        <div class="layout-chips">${chipsHtml(cand)}</div>
+      </div>
+    `;
+
+    let finalLayout = null, errMsg = null, stage3Note = "";
+    const connReq = conn.req(modKey);
+    if (cand.length === 0) {
+      errMsg = "ValueError: 经过 Backend 与混合模型过滤后，没有任何兼容的 KVCacheLayout！";
+      stage3Note = errMsg;
+    } else if (envVal) {
+      if (cand.includes(envVal)) {
+        finalLayout = envVal;
+        stage3Note = `命中最高优先级环境变量 <code>VLLM_KV_CACHE_LAYOUT=${envVal}</code>，且在候选集中合法通过！`;
+      } else {
+        errMsg = `ValueError: VLLM_KV_CACHE_LAYOUT=${envVal} 不在当前兼容候选集 [${cand.join(", ")}] 中，启动直接失败！`;
+        stage3Note = errMsg;
+      }
+    } else if (connReq) {
+      if (cand.includes(connReq)) {
+        finalLayout = connReq;
+        stage3Note = `${conn.desc} → 在候选集中兼容，采纳 Connector 要求的 <strong>${connReq}</strong>！`;
+      } else {
+        finalLayout = cand[0];
+        stage3Note = `⚠️ ${conn.desc}，但 <code>${connReq}</code> 不在候选集 [${cand.join(", ")}] 中 → 打印 Warning 并回退到候选集首选 <strong>${cand[0]}</strong>。`;
+      }
+    } else {
+      finalLayout = cand[0];
+      stage3Note = `无环境变量且无 Connector 覆盖 → 取候选集首位 <strong>${cand[0]}</strong>。`;
+    }
+
+    html += `
+      <div class="sim-stage" style="border-color:${errMsg ? 'var(--c-err)' : 'var(--c-B)'};margin-bottom:0;">
+        <div class="sim-stage-head"><span>Step 3 · 优先级拍板 (Env &gt; Connector &gt; Default)</span><span class="src-tag">utils.py:301-320</span></div>
+        <div style="font-size:0.83rem;color:${errMsg ? 'var(--c-err)' : 'var(--text)'};margin-bottom:8px;">${stage3Note}</div>
+        <div class="layout-chips">${chipsHtml(cand, finalLayout, errMsg && envVal ? envVal : null)}</div>
+      </div>
+    `;
+    document.getElementById("simOutput").innerHTML = html;
+  }
+
+  ["simBackend", "simModel", "simConn", "simEnv"].forEach(id => document.getElementById(id).addEventListener("change", runSim));
+  runSim();
+
+  const rows = [
+    ["FLASH_ATTN / FLASH_ATTN_DIFFKV", "None (全支持)", "LBNHC", "FA2/3/4 与 reshape_and_cache_flash 均显式接受 stride，K+V 拼在 C 维 (flash_attn.py:283,1233)"],
+    ["TRITON_ATTN / TRITON_ATTN_DIFFKV", "None (全支持)", "LBNHC", "Triton 核显式传入 block_stride / page_stride / head_stride (triton_attn.py:274)"],
+    ["FLASHINFER (SM100 Blackwell)", "(LBHNC, BLHNC)", "LBHNC", "SM100 trtllm-gen 算子强制要求 HND 块内序；SM80/SM90 返回 None (flashinfer.py:543-549)"],
+    ["B12X (SM120/121)", "(LBHNC, BLHNC)", "LBHNC", "num_head_slots=2 分离 K/V 平面，且要求 H-before-N (b12x.py:152,248)"],
+    ["FLEX_ATTENTION", "(LBNHC,)", "LBNHC", "必须将 (B, N) 零拷贝压平成单一 token 维，仅 LBNHC 步长合法 (flex_attention.py:130-133)"],
+    ["HPC_ATTN / TURBOQUANT", "(LBNHC,)", "LBNHC", "专用 Hopper / TurboQuant 核假定 LBNHC (hpc_attn.py:321, turboquant_attn.py:141)"],
+    ["CPU_ATTN", "(LBHNC,)", "LBHNC", "CPU 核按 [B, H, 2*N, D] 视图切分 K/V，强制 LBHNC (cpu_attn.py:68,384)"],
+    ["ROCM_ATTN", "(LHBNC, LBHNC)", "LHBNC", "HIP PagedAttention 硬编码分离 K/V 大块 Slab（LHBNC + H=2）(rocm_attn.py:245)"],
+    ["ROCM_AITER_UNIFIED_ATTN", "(LBHNC,) / (LBHNC,LHBNC)", "LBHNC", "开启 KV Connector 时锁死 LBHNC 以保证块连续 (rocm_aiter_unified_attn.py:111)"],
+    ["MLA Dense / Sparse (多数)", "None (全支持)", "LBNHC (=LBHNC)", "H=1 时 H 与 N 置换等价；bind_kv_cache squeeze 为 [B, N, C] (mla_attention.py:715)"],
+    ["FLASHINFER_MLA_SPARSE_SM90", "(LBHNC,)", "LBHNC", "SM90 稀疏 MLA wrapper 固定要求 LBHNC (flashinfer_mla_sparse_sm90.py:154)"],
+    ["DEEPSEEK_V4_INDEXER / V41", "(BLHNC, BLNHC)", "BLHNC", "索引页与 MLA 主页在同 Block 内并排紧打包，强制 Block-outer (indexer.py:239)"],
+    ["GDN_ATTN / MAMBA1 / MAMBA2", "None (全支持)", "随主 Attention", "MambaSpec H=1, N=1，只要 is_block_compact 即保证每个状态页连续 (gdn_attn.py:27)"],
+    ["QSA_STATE (Qwen4Exp / 3.8)", "(BLNHC, BLHNC)", "BLNHC", "QSA 辅助缓存与主 KV 混合不等长页打包，强制 Block-outer (qsa_cache.py:754)"]
+  ];
+
+  const tbody = document.getElementById("backendTbody");
+  function renderTable(q = "") {
+    const kw = q.trim().toLowerCase();
+    tbody.innerHTML = rows
+      .filter(r => !kw || r.join(" ").toLowerCase().includes(kw))
+      .map(r => `<tr>
+        <td><strong>${r[0]}</strong></td>
+        <td class="mono">${r[1]}</td>
+        <td class="mono" style="color:var(--c-B);font-weight:700;">${r[2]}</td>
+        <td>${r[3]}</td>
+      </tr>`).join("");
+  }
+  document.getElementById("backendSearch").addEventListener("input", e => renderTable(e.target.value));
+  renderTable();
+})();
+</script>
+</body>
+</html>

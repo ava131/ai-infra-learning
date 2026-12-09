@@ -1,0 +1,143 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>第 4 页 · 启动分配 8 步链路与 Aliasing — vLLM KV Cache Layout 指南</title>
+<link rel="stylesheet" href="assets/style.css" />
+</head>
+<body data-page="04">
+<div class="app-shell">
+  <aside class="sidebar" id="sidebar"></aside>
+  <main class="main">
+    <div class="page-header">
+      <div>
+        <span class="page-kicker">Page 04 / 07 · Startup Allocation Lifecycle</span>
+        <h1>vLLM 启动时如何分配 Block？8 步全链路与 Aliasing 魔法</h1>
+      </div>
+      <span class="src-tag">core.py:254-383 · kv_cache_utils.py:1648-2773 · worker/utils.py:389-455</span>
+    </div>
+
+    <p>
+      很多同学以为“每个 KV Cache Group 各自申请一块显存、再切 Block”。<strong>在 vLLM v0.30.0 里完全不是这样！</strong>所有设备端 Group 共享<strong>同一块连续 flat <code>int8</code> 大显存</strong>，并全部从 <code>offset = 0</code> 开始<strong>重叠（Alias）</strong>映射；而 <code>KVCacheLayout</code> 决定的是 <code>KVCacheTensor</code> 上的 <code>layer_stride</code> 与 <code>block_stride</code>。
+    </p>
+
+    <div class="lab-card">
+      <div class="lab-header">
+        <div class="lab-title"><span class="lab-pill">Startup Trace</span> 启动分配 8 步全景（逐步点击追踪源码）</div>
+        <div class="btn-group">
+          <button class="btn" id="pipePrev">← 上一步</button>
+          <button class="btn primary" id="pipeNext">下一步 →</button>
+        </div>
+      </div>
+      <div class="pipe-steps" id="pipeSteps"></div>
+      <div id="pipeDetail" class="card" style="margin-bottom:0;background:var(--bg-card-2);"></div>
+    </div>
+
+    <h2>两个最容易惊艳你的底层设计</h2>
+    <div class="grid-2">
+      <div class="card">
+        <strong style="color:var(--c-G);font-size:1rem;">🪄 设计一：多 Group 全从 <code>offset = 0</code> 重叠（Aliasing）</strong>
+        <pre style="font-size:0.78rem;"><code>Flat GPU int8 Buffer [0 .. num_blocks × bytes_per_block)
+ ├── Group 0 (16 FullAttn): offset=0, block_stride=P, layer_stride=B×P
+ ├── Group 1 (16 GDN)     : offset=0, block_stride=P, layer_stride=B×P
+ ├── Group 2 (16 GDN)     : offset=0, block_stride=P, layer_stride=B×P
+ └── Group 3 (16 GDN)     : offset=0, block_stride=P, layer_stride=B×P</code></pre>
+        <p style="font-size:0.86rem;margin-bottom:0;">
+          <strong>为什么绝不会互相写乱？</strong>因为所有 Group 共用<strong>同一个全局 <code>BlockPool</code></strong>，任意时刻同一个 <code>block_id</code>（比如 <code>#42</code>）最多只属于一个 Group！释放后再跨组复用时，<code>KVBlockZeroer</code> 会在 forward 前清零该块（<code>needs_kv_cache_zeroing = True</code>），彻底消灭静态分区显存浪费。
+        </p>
+      </div>
+
+      <div class="card">
+        <strong style="color:var(--c-B);font-size:1rem;">🔪 设计二：虚拟 Kernel Block 切分（与 Layout 强绑定！）</strong>
+        <pre style="font-size:0.78rem;"><code>Manager 侧 (混合对齐后): 1 个 block = 784 tokens (page = P)
+Kernel  侧 (FlashAttn) : 49 个 kernel_block × 16 tokens (ratio = 49)
+
+# create_kv_cache_views (kv_cache_interface.py:366-385):
+assert block_stride == dense_page_size   # 仅未 padding 的 LBNHC/LBHNC 满足!
+kernel_block_stride = block_stride // 49
+kernel_num_blocks   = num_blocks * 49</code></pre>
+        <p style="font-size:0.86rem;margin-bottom:0;">
+          <strong>为什么必须 <code>LBNHC / LBHNC</code>？</strong>因为在 <code>BLHNC / BLNHC</code> 下，<code>block_stride = bytes_per_block</code>（中间夹着别的 Layer），不能直接除以 <code>ratio</code> 切成连续小块！这也是 <strong>Layout 直接制约 Block 分配机制</strong> 的典型例子。
+        </p>
+      </div>
+    </div>
+
+    <nav class="pager" id="pager"></nav>
+  </main>
+</div>
+
+<script src="assets/common.js"></script>
+<script>
+(function () {
+  const steps = [
+    {
+      n: "Step 1", t: "混合模型预对齐", file: "platforms/interface.py:778-963",
+      desc: "<strong>早在 Worker 生成 Spec 之前</strong>，Executor 初始化阶段就先调用 <code>_align_hybrid_block_size</code>：算出 1 个 FullAttn token 字节数与 1 个 Mamba/GDN 状态字节数，自动<strong>抬高 <code>cache_config.block_size</code></strong> 使 <code>attn_page_size ≥ mamba_page_size</code>，再把 <code>mamba_page_size_padded</code> 补齐到与 <code>attn_page_size</code> 完全相等！",
+      code: "attn_block_size = align * cdiv(mamba_page_size, align * attn_page_size_1_token)\ncache_config.block_size = max(cache_config.block_size, attn_block_size)\ncache_config.mamba_page_size_padded = cache_config.block_size * attn_page_size_1_token"
+    },
+    {
+      n: "Step 2", t: "收集各层 Spec", file: "engine/core.py:261 · gpu_model_runner.py:7558",
+      desc: "<code>EngineCore</code> 通过 RPC 调用每个 Worker 的 <code>get_kv_cache_spec()</code>，遍历模型所有注意力/SSM 模块，让每层声明自己的 <code>FullAttentionSpec</code> / <code>MLAAttentionSpec</code> / <code>MambaSpec</code>，并经 <code>attn_backend.customize_spec(spec)</code> 按后端定制（如 NVFP4 改 <code>num_head_slots</code>、inline scales 改 <code>state_content_bytes</code>）。",
+      code: "kv_cache_specs: list[dict[layer_name, KVCacheSpec]] = model_executor.get_kv_cache_specs()\n# 跳过 cross-layer KV sharing 跟随层与 encoder-only 层"
+    },
+    {
+      n: "Step 3", t: "全局敲定 Layout", file: "engine/core.py:289-294 · backends/utils.py:254",
+      desc: "在显存 profiling <strong>之前</strong>（因为 CUDA Graph profiling 需要临时建小 KV Cache），调用 <code>resolve_kv_cache_layout()</code> 求交集、执行 HMA 过滤、按 <code>Env &gt; Connector &gt; Default</code> 选定全局唯一 <code>KVCacheLayout</code>，并广播 <code>set_kv_cache_layout()</code> 给全部 Worker。",
+      code: "layout = resolve_kv_cache_layout(vllm_config, supported_layouts, all_specs)\nmodel_executor.set_kv_cache_layout(layout.name)"
+    },
+    {
+      n: "Step 4", t: "显存 Profiling", file: "worker/gpu_worker.py:528-688",
+      desc: "Worker 运行 dummy <code>profile_run()</code> 测出模型权重 + 激活峰值显存（<code>non_kv_cache_memory</code>），再叠加 CUDA Graph 显存预估，按 <code>gpu_memory_utilization</code>（默认 0.92）算出真正能分给 KV Cache 的可用字节数 <code>available_kv_cache_memory_bytes</code>。",
+      code: "requested = ceil(total_gpu_mem * gpu_memory_utilization)\navailable_kv_mem = requested - profile_result.non_kv_cache_memory - cudagraph_mem"
+    },
+    {
+      n: "Step 5", t: "层分组 (Groups)", file: "core/kv_cache_utils.py:1503-1575, 2252-2344",
+      desc: "<code>get_kv_cache_groups()</code> 把全模型层划分为 <code>KVCacheGroupSpec</code>：若是 Block-outermost 且存在不等长 Page，走 <code>_get_packed_kv_cache_groups</code> 并排紧打包；否则走标准等页分组，取 <code>group_size = min_num_layers</code>（除非最大/最小层数比 &lt; 1.5），大桶拆成多组并用<strong>交错步长 <code>layers[i::num_groups]</code></strong> 分层以保证 PP 各 stage 均衡！",
+      code: "# 例：16 FullAttn + 48 GDN → min=16, max=48 >= 16*1.5 → group_size=16\n# Group 0: 16 FullAttn | Group 1,2,3: GDN[0::3], GDN[1::3], GDN[2::3]"
+    },
+    {
+      n: "Step 6", t: "算 Block 数与 Stride", file: "core/kv_cache_utils.py:1648-1807, 2760",
+      desc: "<code>get_kv_cache_config_from_groups()</code> 计算 <code>bytes_per_block = max_g(sum page_size)</code> 和 <code>num_blocks = avail // bytes_per_block</code>（跨 TP/PP 取 <code>min_num_blocks</code> 并重算 stride）。然后为每个 Group 生成 <code>KVCacheTensor(size, layers, layer_stride, block_stride, offset=0)</code>——<strong>所有 Group 全部从 byte 0 开始重叠！</strong>",
+      code: "# Layer-outer (LBNHC/LBHNC): block_stride = P, layer_stride = num_blocks * P\n# Block-outer (BLNHC/BLHNC): layer_stride = P, block_stride = bytes_per_block"
+    },
+    {
+      n: "Step 7", t: "单 Buffer + View 绑定", file: "worker/utils.py:389-455 · kv_cache_interface.py:347",
+      desc: "<code>allocate_kv_cache()</code> 申请<strong>唯一一块 flat <code>int8</code> 显存</strong>，调用 <code>create_kv_cache_views()</code> 通过 <code>torch.as_strided</code> 创建 5D 视图并切给每层。若存在<strong>虚拟 Kernel Block 切分</strong>（如 manager <code>block_size=784</code>, kernel <code>16</code>, <code>ratio=49</code>），校验 <code>block_stride == dense_page_size</code> 后把 <code>block_stride //= 49</code>、<code>B *= 49</code>！",
+      code: "buf = torch.zeros(bytes_per_block * num_blocks, dtype=torch.int8, device=device)\nview_5d = torch.as_strided(buf, size=(L, B*ratio, H, N_kern, C), stride=strides, storage_offset=offset)\nlayer.bind_kv_cache(view_5d[l].view(dtype))"
+    },
+    {
+      n: "Step 8", t: "初始化 BlockPool", file: "engine/core.py:158-170 · core/block_pool.py:178",
+      desc: "<code>Scheduler</code> 创建 <code>KVCacheManager</code> → <code>HybridKVCacheCoordinator</code> → <strong>1 个全局 <code>BlockPool(num_blocks)</code></strong>。立刻弹出 <code>block_id = 0</code> 永久标记为 <code>null_block</code>，其余 <code>1 .. num_blocks-1</code> 挂入 O(1) 双向链表 <code>FreeKVCacheBlockQueue</code>，随时待命。",
+      code: "scheduler_bs = lcm(*group_block_sizes)\nhash_bs      = gcd(*prefix_cacheable_group_block_sizes)\nKVCacheManager(kv_cache_config=scheduler_kv_cache_config)"
+    }
+  ];
+
+  let cur = 0;
+  const grid = document.getElementById("pipeSteps");
+  const detail = document.getElementById("pipeDetail");
+  function render() {
+    grid.innerHTML = steps.map((s, i) => `
+      <div class="pipe-step ${i === cur ? 'active' : ''}" data-i="${i}">
+        <div class="n">${s.n}</div>
+        <div class="t">${s.t}</div>
+      </div>
+    `).join("");
+    grid.querySelectorAll(".pipe-step").forEach(el => el.addEventListener("click", () => { cur = +el.dataset.i; render(); }));
+    const s = steps[cur];
+    detail.innerHTML = `
+      <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+        <strong style="font-size:1.02rem;">${s.n} · ${s.t}</strong>
+        <span class="src-tag">${s.file}</span>
+      </div>
+      <p style="font-size:0.9rem;margin-bottom:10px;">${s.desc}</p>
+      <pre style="margin:0;"><code>${s.code}</code></pre>
+    `;
+  }
+  document.getElementById("pipePrev").addEventListener("click", () => { cur = (cur + steps.length - 1) % steps.length; render(); });
+  document.getElementById("pipeNext").addEventListener("click", () => { cur = (cur + 1) % steps.length; render(); });
+  render();
+})();
+</script>
+</body>
+</html>

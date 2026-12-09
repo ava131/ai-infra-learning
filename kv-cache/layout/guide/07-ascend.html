@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>第 7 页 · 昇腾 vllm-ascend 差异与自测 — vLLM KV Cache Layout 指南</title>
+<link rel="stylesheet" href="assets/style.css" />
+</head>
+<body data-page="07">
+<div class="app-shell">
+  <aside class="sidebar" id="sidebar"></aside>
+  <main class="main">
+    <div class="page-header">
+      <div>
+        <span class="page-kicker">Page 07 / 07 · Huawei Ascend NPU &amp; Self-Check</span>
+        <h1>切换到昇腾 <code>vllm-ascend</code> (v0.30.0) 的变化、ND/NZ 揭秘与自测</h1>
+      </div>
+      <span class="src-tag">vllm_ascend/worker/model_runner_v1.py · v2/attn_utils.py · ops/gdn.py</span>
+    </div>
+
+    <div class="callout ascend">
+      <strong>第一大真相：<code>vllm-ascend</code> 并没有直接使用上游的 5D 统一分配器！</strong><br/>
+      它在 <code>patch_attn_utils.py</code> 中 monkey-patch 替换了上游 <code>allocate_kv_cache</code>（在 <code>v2/attn_utils.py:1454</code> 直接 <code>del layout</code>），也替换了 <code>bind_kv_cache_to_layers</code>。原因在于昇腾算子要求绑定的不是单个 <code>[B, H, N, C]</code> 张量，而是 <strong>2 元组 <code>(k_cache, v_cache)</code></strong>、<strong>MLA 拆分的 <code>(nope_cache, rope_cache)</code></strong> 或 <strong><code>[conv_state, ssm_state]</code></strong>！
+    </div>
+
+    <!-- Lab 6 -->
+    <div class="lab-card">
+      <div class="lab-header">
+        <div class="lab-title"><span class="lab-pill">Lab 6</span> Native CUDA vs Ascend NPU 场景对比台</div>
+        <div class="btn-group" id="ascendTabs">
+          <button class="btn orange active" data-tab="gqa">标准 GQA / FullAttn</button>
+          <button class="btn orange" data-tab="nz">ND vs FRACTAL_NZ 三种形态</button>
+          <button class="btn orange" data-tab="mla">DeepSeek MLA / SFA</button>
+          <button class="btn orange" data-tab="hybrid">Qwen3.8 混合 GDN</button>
+          <button class="btn orange" data-tab="pd">PD 分离 / Mooncake RDMA</button>
+        </div>
+      </div>
+      <div id="ascendContent"></div>
+    </div>
+
+    <h2>昇腾 NPU 的 6 条核心硬约束（避坑速记）</h2>
+    <div class="grid-3">
+      <div class="card" style="margin-bottom:0;">
+        <strong style="color:var(--c-A);">1. 共享池仅认 <code>LBNHC / LBHNC</code></strong>
+        <p style="font-size:0.86rem;margin-top:6px;margin-bottom:0;">所有 <code>#51718</code> 混合共享池路径都检查 <code>is_layer_compact and is_block_compact</code>；遇到 <code>BL* / LHBNC / BHLNC</code> 时，<code>NPUWorker</code> 按比例缩减可用显存并降级为独立 per-layer 分配。</p>
+      </div>
+      <div class="card" style="margin-bottom:0;">
+        <strong style="color:var(--c-A);">2. 默认 <code>block_size = 128</code></strong>
+        <p style="font-size:0.86rem;margin-top:6px;margin-bottom:0;">相比 CUDA 常见的 16/32，Ascend 默认 <code>128</code>（前缀缓存/chunked prefill 强制 128；SFA 仅支持 <code>[128]</code>；A5 C8-MXFP 要求 <code>512</code> 的倍数）。</p>
+      </div>
+      <div class="card" style="margin-bottom:0;">
+        <strong style="color:var(--c-A);">3. PD 传输强制 2 MiB 对齐</strong>
+        <p style="font-size:0.86rem;margin-top:6px;margin-bottom:0;">开启 <code>kv_transfer_config</code> 时，裸 <code>int8</code> buffer 多分配 2 MiB 并切片对齐到 <code>data_ptr % 2MiB == 0</code>，服务 Mooncake / ADXL / HCCL RDMA 注册。</p>
+      </div>
+      <div class="card" style="margin-bottom:0;">
+        <strong style="color:var(--c-A);">4. FIA vs PA 连续性分裂</strong>
+        <p style="font-size:0.86rem;margin-top:6px;margin-bottom:0;">主路径 FIA 支持 block-interleaved 非连续 K/V 视图；但 <code>_npu_paged_attention</code>（ACLGraph / Gemma4 512-dim）严格要求独立连续的 <code>(k_tensor, v_tensor)</code>。</p>
+      </div>
+      <div class="card" style="margin-bottom:0;">
+        <strong style="color:var(--c-A);">5. GDN 规避 <code>AutoContiguous</code></strong>
+        <p style="font-size:0.86rem;margin-top:6px;margin-bottom:0;">混合模型里 <code>ssm_state</code> 因 padding 带跨步 stride，直接 <code>ssm_state[idx]</code> 会触发 NPU 把整池拷成连续！Ascend 用 Triton <code>gather/scatter_ssm_states</code> 绕过。</p>
+      </div>
+      <div class="card" style="margin-bottom:0;">
+        <strong style="color:var(--c-A);">6. 零步长逐层复用 (<code>layer_stride=0</code>)</strong>
+        <p style="font-size:0.86rem;margin-top:6px;margin-bottom:0;">Mooncake Layer-wise PD 流水线支持 <code>layer_stride == 0</code> 环形缓冲复用，Prefill 边算边发极度省显存。</p>
+      </div>
+    </div>
+
+    <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:10px;margin-top:34px;margin-bottom:12px;">
+      <h2 style="margin:0;">学完检验：5 道硬核源码判断题</h2>
+      <span class="src-tag" id="quizScore">得分：0 / 5</span>
+    </div>
+    <div id="quizContainer"></div>
+
+    <nav class="pager" id="pager"></nav>
+  </main>
+</div>
+
+<script src="assets/common.js"></script>
+<script>
+(function () {
+  const tabs = {
+    gqa: `
+      <div class="grid-2">
+        <div class="card" style="margin-bottom:0;background:var(--bg-card-2);">
+          <strong style="color:var(--c-B);">🟢 Native vLLM (CUDA)</strong>
+          <ul style="font-size:0.86rem;margin-top:8px;">
+            <li><strong>单张量绑定</strong>：每层绑定 1 个 4D <code>[B, H, N, 2D]</code>（K/V 拼在 <code>C</code> 维）</li>
+            <li><strong>全 6 布局通吃</strong>：<code>reshape_and_cache_flash</code> 与 FA3/Triton 接受任意 stride</li>
+            <li><strong>常用 Block Size</strong>：<code>16</code> 或 <code>32</code></li>
+          </ul>
+        </div>
+        <div class="card" style="margin-bottom:0;background:var(--bg-card-2);border-color:color-mix(in srgb,var(--c-A) 35%,transparent);">
+          <strong style="color:var(--c-A);">🟠 vLLM-Ascend (NPU)</strong>
+          <ul style="font-size:0.86rem;margin-top:8px;">
+            <li><strong>2 元组绑定</strong>：<code>layer.kv_cache = (k_cache, v_cache)</code>。默认 NHD 为 <code>(2, B, N, H, D)</code>；设 <code>VLLM_KV_CACHE_LAYOUT=LBHNC/HND</code> 启用 <code>BNSD</code> <code>(2, B, H, N, D)</code>（<code>attention_v1.py:116</code>）</li>
+            <li><strong>FIA vs PA 分化</strong>：主路径 FIA 支持单 buffer 内块交错非连续 K/V；<code>_npu_paged_attention</code> 强制两块独立连续 K/V</li>
+            <li><strong>写入算子</strong>：A2/A3 NHD 走 <code>npu_scatter_pa_kv_cache</code>，HND 走 <code>_C_ascend.npu_scatter_pa_kv_cache(scatter_mode="NHSD")</code>；A5 permute 后复用</li>
+          </ul>
+        </div>
+      </div>
+    `,
+    nz: `
+      <p style="font-size:0.88rem;margin-bottom:12px;">
+        <strong>重要纠偏：</strong>Atlas A2/A3/A5 的常规 KV Cache <strong>并不是</strong> <code>ACL_FORMAT_FRACTAL_NZ</code>，而是线性 <code>ND</code>（<code>int8</code>）！源码里 NZ 仅在以下 <strong>3 个特定场景</strong>出现：
+      </p>
+      <div class="grid-3" style="margin-bottom:14px;">
+        <div class="stat-box">
+          <div class="lbl" style="color:var(--c-A);">① Ascend 310P · 真硬件 NZ</div>
+          <div style="font-size:0.82rem;margin-top:6px;">通过 <code>empty_with_format(acl_format=ACL_FORMAT_FRACTAL_NZ=29)</code> 分配 4D 分形块 <code>(B, H*D//16, N, 16)</code>；不支持 HND/BNSD；Mamba 保持 ND。</div>
+        </div>
+        <div class="stat-box">
+          <div class="lbl" style="color:var(--c-A);">② A2/A3 MLA D-Node · "ND 格式, NZ 形状"</div>
+          <div style="font-size:0.82rem;margin-top:6px;">开启 <code>enable_kv_nz</code> 时，底层仍是 ND <code>int8</code>，但手动 view 成 <code>(B, 1, dim//16, N, 16)</code>（INT8 为 32）给 FIA 的 <code>PA_NZ</code> 模式吃（<code>mla_v1.py:2825</code>）。</div>
+        </div>
+        <div class="stat-box">
+          <div class="lbl" style="color:var(--c-A);">③ Atlas A5 C8-MXFP · 打包 PA_NZ</div>
+          <div style="font-size:0.82rem;margin-top:6px;">单块 ND buffer 按 512-token block 打包 <code>[K | K_scale | V | V_scale | pad]</code>，暴露 5D FP8 + 6D E8M0 scale 4 元组供 QFA <code>layout_kv="PA_NZ"</code> 读取。</div>
+        </div>
+      </div>
+      <div class="ctrl-row" style="margin-bottom:10px;justify-content:space-between;">
+        <span style="font-size:0.84rem;font-weight:700;">直观对比：<code>[N=4 tokens × D=8 cols]</code> 在 ND vs 分形 NZ（4×2 瓦片示意）里的物理顺序</span>
+        <div class="btn-group">
+          <button class="btn orange active" id="btnND">标准 ND（逐行平铺）</button>
+          <button class="btn orange" id="btnNZ">分形 NZ（按列瓦片 Z 字块）</button>
+        </div>
+      </div>
+      <div class="nz-grid" id="nzMatrix"></div>
+      <div id="nzNote" style="font-size:0.82rem;color:var(--text-muted);margin-top:8px;"></div>
+    `,
+    mla: `
+      <div class="grid-2">
+        <div class="card" style="margin-bottom:0;background:var(--bg-card-2);">
+          <strong style="color:var(--c-B);">🟢 Native vLLM (CUDA MLA)</strong>
+          <ul style="font-size:0.86rem;margin-top:8px;">
+            <li><strong>单融合张量</strong>：<code>(num_blocks, block_size, kv_lora_rank + qk_rope_dim)</code>（512+64=576，或 FP8 656B）</li>
+            <li><code>H = 1</code>，<code>LBNHC ≡ LBHNC</code>；由 <code>concat_and_cache_mla</code> 一次写入</li>
+          </ul>
+        </div>
+        <div class="card" style="margin-bottom:0;background:var(--bg-card-2);border-color:color-mix(in srgb,var(--c-A) 35%,transparent);">
+          <strong style="color:var(--c-A);">🟠 vLLM-Ascend (NPU MLA / SFA)</strong>
+          <ul style="font-size:0.86rem;margin-top:8px;">
+            <li><strong>默认拆成 <code>(nope_cache, rope_cache)</code></strong>：<code>(B, N, 1, 512)</code> + <code>(B, N, 1, 64)</code>，配合 <code>npu_kv_rmsnorm_rope_cache</code></li>
+            <li><strong>A3 单 Buffer 双 View</strong>：每块内 <strong>Component-Major</strong> <code>[全部 NoPE | 全部 RoPE | pad]</code>，同一裸 buffer 切出两个 page-strided 视图</li>
+            <li><strong>A5 FlashMLA（无 PD）</strong>：回归单张量 token-interleaved <code>(B, N, 1, 576)</code></li>
+            <li><strong>SFA C8 Indexer</strong>：把 <code>dsa_k + dsa_k_scale</code> 打包进同一块 2M 对齐 buffer，RDMA 注册数减半</li>
+          </ul>
+        </div>
+      </div>
+    `,
+    hybrid: `
+      <div class="grid-2">
+        <div class="card" style="margin-bottom:0;background:var(--bg-card-2);">
+          <strong style="color:var(--c-B);">🟢 Native vLLM (Qwen3.8-27B CUDA)</strong>
+          <ul style="font-size:0.86rem;margin-top:8px;">
+            <li>单块 flat <code>int8</code> 显存，4 Group 从 <code>offset=0</code> 重叠映射</li>
+            <li><code>MambaBase.bind_kv_cache</code> 从 <code>[B, 1, 1, C]</code> 切片出 <code>(conv_state, ssm_state)</code></li>
+            <li>CUDA 核原生支持带 padded block stride 的状态索引</li>
+          </ul>
+        </div>
+        <div class="card" style="margin-bottom:0;background:var(--bg-card-2);border-color:color-mix(in srgb,var(--c-A) 35%,transparent);">
+          <strong style="color:var(--c-A);">🟠 vLLM-Ascend (Qwen3.8-27B NPU)</strong>
+          <ul style="font-size:0.86rem;margin-top:8px;">
+            <li><strong>共享 Overlay 门槛</strong>：仅 <code>LBNHC / LBHNC</code> 允许走单一 <code>hybrid_backing</code>；每层切出 <code>[conv_state, ssm_state]</code>（dim 0 步长 = <code>page_size_padded</code>）</li>
+            <li><strong>规避 NPU <code>AutoContiguous</code> 灾难</strong>（<code>ops/gdn.py:790-837</code>）：因 <code>ssm_state</code> 非连续，直接 <code>ssm_state[idx]</code> 会把整池拷成连续！Ascend 用自研 Triton <code>gather_ssm_states / scatter_ssm_states_</code> 原地跨步读写</li>
+            <li><strong>Triton-Ascend 核限</strong>：设 <code>_TEMPORAL_TILES = 1</code> 以防超 65535 <code>coreDim</code> 上限</li>
+            <li><strong>310P 混合模型</strong>：Attention 保持独立 <code>FRACTAL_NZ</code>，GDN 组之间在 ND 空间共享槽位</li>
+          </ul>
+        </div>
+      </div>
+    `,
+    pd: `
+      <div class="grid-2">
+        <div class="card" style="margin-bottom:0;background:var(--bg-card-2);">
+          <strong style="color:var(--c-B);">🟢 Native vLLM (NIXL / Mooncake CUDA)</strong>
+          <ul style="font-size:0.86rem;margin-top:8px;">
+            <li>非 MLA 偏好 <code>LBHNC (HND)</code>，确保异构 TP 下可按 Head 连续切块传输</li>
+            <li>HiSparse 卸载要求 <code>BLHNC</code> 实现整块单次 DMA</li>
+          </ul>
+        </div>
+        <div class="card" style="margin-bottom:0;background:var(--bg-card-2);border-color:color-mix(in srgb,var(--c-A) 35%,transparent);">
+          <strong style="color:var(--c-A);">🟠 vLLM-Ascend (Mooncake V2 / Layerwise PD)</strong>
+          <ul style="font-size:0.86rem;margin-top:8px;">
+            <li><strong>强制 2 MiB 对齐</strong>：所有 KV buffer 均按 <code>2 * 1024 * 1024</code> 对齐供 RDMA 注册</li>
+            <li><strong>Mooncake V2 强制 <code>HND</code></strong>（非 MLA）：实现异构 TP 零重排 D2D RDMA；对 Component-Major MLA 将双视图合并为单一裸页元数据</li>
+            <li><strong>Layer-wise 零步长复用</strong>：支持 <code>layer_stride == 0</code> 环形缓冲复用，Prefill 边算边发</li>
+            <li><strong>D-Node ND→NZ</strong>：若 D 节点开 <code>enable_kv_nz</code>，RDMA 收到 ND 块后重排为 NZ 形状</li>
+          </ul>
+        </div>
+      </div>
+    `
+  };
+
+  const container = document.getElementById("ascendContent");
+  function renderNZ(mode) {
+    const m = document.getElementById("nzMatrix"), note = document.getElementById("nzNote");
+    if (!m) return;
+    const palette = ["var(--c-B-bg)", "var(--c-G-bg)", "var(--c-H-bg)", "var(--c-A-bg)"];
+    const textCol = ["var(--c-B)", "var(--c-G)", "var(--c-H)", "var(--c-A)"];
+    const items = [];
+    if (mode === "ND") {
+      for (let t = 0; t < 4; t++) for (let d = 0; d < 8; d++) {
+        const tile = Math.floor(d / 2);
+        items.push({ seq: t * 8 + d, label: `T${t}D${d}`, bg: palette[tile], col: textCol[tile] });
+      }
+      note.innerHTML = "<strong>ND 顺序（0→31）：</strong>逐行平铺 Token 0..3。注意同色瓦片在物理内存里是<strong>跳跃不连续</strong>的。";
+    } else {
+      let seq = 0;
+      for (let tile = 0; tile < 4; tile++) for (let t = 0; t < 4; t++) for (let sub = 0; sub < 2; sub++) {
+        const d = tile * 2 + sub;
+        items.push({ seq: seq++, label: `T${t}D${d}`, bg: palette[tile], col: textCol[tile] });
+      }
+      note.innerHTML = "<strong>FRACTAL_NZ 顺序（0→31）：</strong>按 <code>D//16</code>（图中简化为 <code>D//2</code>）切成 4 个竖条分形瓦片，<strong>同色瓦片物理完全连续</strong>！昇腾 AICore Cube 单元可直接整块吞入 16×16 瓦片。";
+    }
+    m.innerHTML = items.map(it => `
+      <div class="nz-cell" style="background:${it.bg};color:${it.col};border:1px solid color-mix(in srgb,${it.col} 35%,transparent);">
+        <div style="font-size:0.62rem;opacity:0.7;">#${it.seq}</div>
+        <div>${it.label}</div>
+      </div>
+    `).join("");
+  }
+
+  function showTab(key) {
+    document.querySelectorAll("#ascendTabs .btn").forEach(b => b.classList.toggle("active", b.dataset.tab === key));
+    container.innerHTML = tabs[key];
+    if (key === "nz") {
+      renderNZ("ND");
+      const bND = document.getElementById("btnND"), bNZ = document.getElementById("btnNZ");
+      bND.addEventListener("click", () => { bND.classList.add("active"); bNZ.classList.remove("active"); renderNZ("ND"); });
+      bNZ.addEventListener("click", () => { bNZ.classList.add("active"); bND.classList.remove("active"); renderNZ("NZ"); });
+    }
+  }
+  document.querySelectorAll("#ascendTabs .btn").forEach(b => b.addEventListener("click", () => showTab(b.dataset.tab)));
+  showTab("gqa");
+
+  // 5-question Quiz
+  const qs = [
+    {
+      q: "1. 在 vLLM v0.30.0 的 <code>BHLNC</code> 布局下，某一层某一个 Block 对应的 Page（固定 L 和 B 后的 [H, N, C]）在 HBM 中是连续的吗？",
+      opts: [
+        "是，所有 6 种布局的 Page 内部都连续",
+        "否，Page 会按 Head 被撕裂成多段，中间夹着其他 Layer 的数据，因此 HMA 混合模型会自动禁用 BHLNC",
+        "只有在 MLA 模式下不连续"
+      ],
+      ans: 1,
+      exp: "正确！BHLNC 物理顺序是 [B, H, L, N, C]，L 夹在了 H 与 N 之间，因此 is_block_compact = False。只有在 H=1（如 MLA）时才退化为连续；在一般多头混合模型中，resolve_kv_cache_layout() 会直接过滤掉 BHLNC 与 LHBNC。"
+    },
+    {
+      q: "2. 以 Qwen3.8-27B（16 层 FullAttention + 48 层 Gated DeltaNet）为例，vLLM 启动后会创建几个 KV Cache Group？显存怎么分？",
+      opts: [
+        "2 个 Group（1 个 16 层 + 1 个 48 层），按显存 1:3 静态切分",
+        "4 个等宽 16-layer Group（1 个 FullAttn + 3 个交错拆分的 GDN），4 个 Group 全部从 offset=0 重叠共享同一块 flat int8 显存池",
+        "64 个 Group，每层各自独立管理 BlockPool"
+      ],
+      ans: 1,
+      exp: "正确！_get_kv_cache_groups_uniform_page_size 看到 min=16, max=48 >= 16*1.5，取 group_size=16，将 48 层 GDN 按 layers[i::3] 拆成 3 组，共 4 组且每块同为 16×P 字节，共享同一个全局 BlockPool，做到零静态分区浪费。"
+    },
+    {
+      q: "3. 当新请求命中前缀缓存时，<code>FullAttentionManager</code> 和 <code>MambaManager</code> 的扫描方向有何不同？",
+      opts: [
+        "两者都从左往右（Block 0 开始）扫描，遇第一个 Miss 停止",
+        "FullAttentionManager 从左往右扫描；MambaManager 从右往左扫描，命中最近一个状态快照即停，左侧全部填 null_block (0)",
+        "Mamba/GDN 层不支持前缀缓存"
+      ],
+      ans: 1,
+      exp: "正确！FullAttention 需要从头到尾完整的 KV 历史，必须左→右扫描；而 Mamba/GDN 是循环状态，只需要最右端那一份快照即可接着推理，所以右→左扫描命中即停，左侧历史槽位全填 block_id=0 (null_block)。"
+    },
+    {
+      q: "4. 在原生 vLLM 启动混合模型（如 Qwen3.8-27B）时，如果强行设置 <code>VLLM_KV_CACHE_LAYOUT=LHBNC</code> 会发生什么？",
+      opts: [
+        "静默忽略并回退到 LBNHC",
+        "正常运行，只是性能略降",
+        "启动直接抛出 ValueError，因为环境变量覆盖要求必须位于经过 HMA 过滤后的候选集中"
+      ],
+      ans: 2,
+      exp: "正确！在 backends/utils.py:289-307 中，混合规格先过滤掉非 is_block_compact 的 LHBNC/BHLNC，随后检查 envs.VLLM_KV_CACHE_LAYOUT 时若不在 candidates 中会直接 raise ValueError（只有 KV Connector 不兼容时才是 warning 回退）。"
+    },
+    {
+      q: "5. 关于 <code>vllm-ascend v0.30.0</code> 中的 NZ 格式，以下哪项描述是完全准确的？",
+      opts: [
+        "Atlas A2/A3/A5 上所有 KV Cache 都用 ACL_FORMAT_FRACTAL_NZ 分配",
+        "Ascend 310P 使用真硬件 ACL_FORMAT_FRACTAL_NZ 分配 Attention KV；而 A2/A3 MLA D-Node 的 enable_kv_nz 是“底层 ND 格式 + 手动 NZ 形状 (PA_NZ)”",
+        "vllm-ascend 完全照搬上游的 6 种 KVCacheLayout，不需要任何补丁"
+      ],
+      ans: 1,
+      exp: "正确！A2/A3/A5 默认是线性 ND int8；仅 310P 用 empty_with_format(..., ACL_FORMAT_FRACTAL_NZ=29) 分配真硬件 NZ，而 A2/A3 MLA D-Node（enable_kv_nz）与 A5 C8-MXFP 都是底层 ND 存储、逻辑 view 成 NZ 形状（PA_NZ）以适配 FIA/QFA 算子。"
+    }
+  ];
+
+  let score = 0;
+  const answered = new Set();
+  const box = document.getElementById("quizContainer");
+  box.innerHTML = qs.map((item, qi) => `
+    <div class="quiz-q" id="qq-${qi}">
+      <div style="font-weight:750;font-size:0.95rem;">${item.q}</div>
+      <div class="quiz-opts">
+        ${item.opts.map((o, oi) => `<button class="quiz-opt" data-qi="${qi}" data-oi="${oi}">${String.fromCharCode(65 + oi)}. ${o}</button>`).join("")}
+      </div>
+      <div class="quiz-exp" id="qexp-${qi}">${item.exp}</div>
+    </div>
+  `).join("");
+
+  box.querySelectorAll(".quiz-opt").forEach(btn => {
+    btn.addEventListener("click", () => {
+      const qi = +btn.dataset.qi, oi = +btn.dataset.oi;
+      if (answered.has(qi)) return;
+      answered.add(qi);
+      const q = qs[qi];
+      box.querySelectorAll(`.quiz-opt[data-qi="${qi}"]`).forEach((s, idx) => {
+        if (idx === q.ans) s.classList.add("correct");
+        else if (idx === oi) s.classList.add("wrong");
+      });
+      if (oi === q.ans) score++;
+      document.getElementById(`qexp-${qi}`).classList.add("show");
+      document.getElementById("quizScore").textContent = `得分：${score} / ${qs.length}`;
+    });
+  });
+})();
+</script>
+</body>
+</html>
